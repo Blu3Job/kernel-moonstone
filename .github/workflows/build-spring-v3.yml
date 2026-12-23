@@ -1,0 +1,72 @@
+name: Build spring v3 (driver layar)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - name: Kosongkan disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Pasang paket
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev dwarves cpio lz4 python3 rsync
+
+      - name: Ambil source
+        run: |
+          git clone --depth 1 -b spring-v-oss https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git kernel
+          git clone --depth 1 -b spring-v-oss https://github.com/MiCode/vendor_opensource_display-drivers.git display
+
+      - name: Ambil AOSP Clang
+        run: |
+          mkdir clang
+          curl -fL https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android14-release/clang-r487747c.tar.gz | tar -xz -C clang
+          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
+
+      - name: Config
+        working-directory: kernel
+        run: |
+          MAKE="make O=../out ARCH=arm64 LLVM=1"
+          $MAKE gki_defconfig
+          ./scripts/kconfig/merge_config.sh -m -O ../out ../out/.config arch/arm64/configs/vendor/blair_GKI.config
+          ./scripts/config --file ../out/.config -d LTO_CLANG_FULL -e LTO_CLANG_THIN
+          $MAKE olddefconfig
+
+      - name: Compile Image dan modul kernel
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          make O=../out ARCH=arm64 LLVM=1 -j$(nproc) Image modules 2>&1 | tee ../kernel.log
+
+      - name: Matikan mi_disp
+        run: |
+          sed -i -e '/-DMI_DISPLAY_MODIFY/d' -e ':a;/mi_disp\/.*\\$/{N;ba}' -e '/+=[[:space:]]*mi_disp\//d' display/msm/Kbuild
+          sed -i '/MI_DISPLAY_MODIFY\|MI_DISP_/d' display/config/gki_blairdisp.conf
+
+          sed -i 's/^obj-$(CONFIG_DRM_MSM) += msm\/$/obj-m += msm\//' display/Kbuild
+          grep -q '^obj-m += msm/' display/Kbuild
+
+      - name: Compile driver layar
+        run: |
+          set -o pipefail
+          make -C kernel O=$PWD/out ARCH=arm64 LLVM=1 M=$PWD/display DISPLAY_ROOT=$PWD/display CONFIG_ARCH_BLAIR=y KBUILD_MODPOST_WARN=1 -k -j$(nproc) modules 2>&1 | tee display.log
+          test -f display/msm/msm_drm.ko
+
+      - name: Kumpulkan hasil
+        if: always()
+        run: |
+          mkdir -p hasil/modules
+          find out display -name '*.ko' -exec cp {} hasil/modules/ \;
+          cp out/.config hasil/config.txt || true
+          cp out/arch/arm64/boot/Image out/Module.symvers *.log hasil/ || true
+
+      - name: Simpan hasil
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: hasil-v3
+          path: hasil
