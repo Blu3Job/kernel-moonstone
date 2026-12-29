@@ -1,0 +1,88 @@
+name: Build spring v12 (tes hidup)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - name: Kosongkan disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Pasang paket
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev dwarves cpio lz4 python3 rsync
+
+      - name: Ambil source
+        run: |
+          git clone --depth 1 -b spring-v-oss https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git kernel
+
+      - name: Ambil AOSP Clang
+        run: |
+          mkdir clang
+          curl -fL https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android14-release/clang-r487747c.tar.gz | tar -xz -C clang
+          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
+
+      - name: Config
+        working-directory: kernel
+        run: |
+          MAKE="make O=../out ARCH=arm64 LLVM=1"
+          $MAKE gki_defconfig
+          ./scripts/kconfig/merge_config.sh -m -O ../out ../out/.config arch/arm64/configs/vendor/blair_GKI.config
+          ./scripts/config --file ../out/.config -d LTO_CLANG_FULL -e LTO_CLANG_THIN
+          $MAKE olddefconfig
+
+      - name: Tambah titik tes
+        run: |
+          python3 - <<'PY'
+          p = 'kernel/init/main.c'
+          s = open(p).read()
+
+          def sisip(anchor, teks, sebelum=False):
+              global s
+              assert s.count(anchor) == 1, anchor
+              s = s.replace(anchor, teks + anchor if sebelum else anchor + teks)
+
+          helper = '''
+          #include <linux/reboot.h>
+          #include <linux/delay.h>
+          static int tes_tahap;
+          static int __init tes_setup(char *str)
+          {
+          	get_option(&str, &tes_tahap);
+          	return 1;
+          }
+          __setup("tes=", tes_setup);
+
+          static void tes(int n)
+          {
+          	if (tes_tahap != n)
+          		return;
+          	pr_emerg("tes: restart di tahap %d\\n", n);
+          	mdelay(3000);
+          	emergency_restart();
+          }
+
+          '''
+          sisip('static int __ref kernel_init(void *unused)\n', helper, sebelum=True)
+          sisip('\tdo_basic_setup();\n', '\ttes(1);\n')
+          sisip('\tconsole_on_rootfs();\n', '\ttes(2);\n')
+          sisip('\tasync_synchronize_full();\n', '\ttes(3);\n')
+          sisip('\tif (ramdisk_execute_command) {\n', '\ttes(4);\n\n', sebelum=True)
+          open(p, 'w').write(s)
+          PY
+
+      - name: Compile Image
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          make O=../out ARCH=arm64 LLVM=1 -j$(nproc) Image 2>&1 | tee ../kernel.log
+
+      - name: Simpan hasil
+        uses: actions/upload-artifact@v4
+        with:
+          name: hasil-v12
+          path: out/arch/arm64/boot/Image
