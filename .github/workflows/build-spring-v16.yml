@@ -1,0 +1,242 @@
+name: Build spring v16 (ion shim)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 350
+    steps:
+      - name: Kosongkan disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+
+      - name: Pasang paket
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bc bison flex libssl-dev libelf-dev dwarves cpio lz4 python3 rsync
+
+      - name: Ambil source
+        run: |
+          git clone --depth 1 -b spring-v-oss https://github.com/MiCode/Xiaomi_Kernel_OpenSource.git kernel
+
+      - name: Ambil AOSP Clang
+        run: |
+          mkdir clang
+          curl -fL https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android14-release/clang-r487747c.tar.gz | tar -xz -C clang
+          echo "$PWD/clang/bin" >> "$GITHUB_PATH"
+
+      - name: Config
+        working-directory: kernel
+        run: |
+          MAKE="make O=../out ARCH=arm64 LLVM=1"
+          $MAKE gki_defconfig
+          ./scripts/kconfig/merge_config.sh -m -O ../out ../out/.config arch/arm64/configs/vendor/blair_GKI.config
+          ./scripts/config --file ../out/.config -d LTO_CLANG_FULL -e LTO_CLANG_THIN
+          $MAKE olddefconfig
+
+      - name: SELinux permissive (khusus tes)
+        run: |
+          f=kernel/security/selinux/include/security.h
+          sed -i 's/return READ_ONCE(state->enforcing);/return false;/' $f
+          grep -A3 'bool enforcing_enabled' $f | grep -q 'return false;'
+
+      - name: Tambah ION shim
+        run: |
+          cat > kernel/drivers/dma-buf/ion_shim.c <<'EOF'
+          // SPDX-License-Identifier: GPL-2.0
+          /*
+           * ion_shim: minimal /dev/ion on top of DMA-BUF heaps, so that a 5.4 vendor
+           * userspace can allocate buffers on a 6.1 kernel. Experimental.
+           *
+           * Only ALLOC, HEAP_QUERY and ABI_VERSION are implemented. Secure (content
+           * protection) allocations are refused on purpose.
+           */
+          #include <linux/dma-heap.h>
+          #include <linux/fcntl.h>
+          #include <linux/fs.h>
+          #include <linux/init.h>
+          #include <linux/ioctl.h>
+          #include <linux/kernel.h>
+          #include <linux/miscdevice.h>
+          #include <linux/string.h>
+          #include <linux/uaccess.h>
+
+          /* ABI of the 5.4 msm ION (include/uapi/linux/ion.h, msm_ion_ids.h) */
+          struct ion_allocation_data {
+          	__u64 len;
+          	__u32 heap_id_mask;
+          	__u32 flags;
+          	__u32 fd;
+          	__u32 unused;
+          };
+
+          struct ion_heap_data {
+          	char name[32];
+          	__u32 type;
+          	__u32 heap_id;
+          	__u32 reserved0, reserved1, reserved2;
+          };
+
+          struct ion_heap_query {
+          	__u32 cnt;
+          	__u32 reserved0;
+          	__u64 heaps;
+          	__u32 reserved1, reserved2;
+          };
+
+          #define ION_IOC_ALLOC		_IOWR('I', 0, struct ion_allocation_data)
+          #define ION_IOC_HEAP_QUERY	_IOWR('I', 8, struct ion_heap_query)
+          #define ION_IOC_ABI_VERSION	_IOR('I', 9, __u32)
+
+          #define ION_FLAG_CACHED		1U
+          #define ION_FLAG_SECURE		(1U << 31)
+          #define ION_FLAGS_CP_MASK	0x6FFE8000U
+
+          #define ION_TYPE_DMA		2
+          #define ION_TYPE_MSM_SYSTEM	21
+
+          static const struct ion_map {
+          	unsigned int bit;
+          	unsigned int type;
+          	const char *ion_name;
+          	const char *heap;	/* dma-buf heap, cached */
+          	const char *uncached;	/* NULL: same heap */
+          } ion_map[] = {
+          	/* order = allocation preference, lowest bit first, as in ION */
+          	{ 1, ION_TYPE_DMA, "qsecom_ta", "qcom,qseecom-ta", NULL },
+          	{ 3, ION_TYPE_DMA, "display", "qcom,display", NULL },
+          	{ 4, ION_TYPE_DMA, "adsp", "qcom,adsp", NULL },
+          	{ 5, ION_TYPE_DMA, "audio_ml", "qcom,audio-ml", NULL },
+          	{ 6, ION_TYPE_DMA, "user_contig", "qcom,user-contig", NULL },
+          	{ 7, ION_TYPE_DMA, "qsecom", "qcom,qseecom", NULL },
+          	{ 25, ION_TYPE_MSM_SYSTEM, "system", "qcom,system", "qcom,system-uncached" },
+          };
+
+          static long ion_shim_alloc(void __user *argp)
+          {
+          	struct ion_allocation_data d;
+          	int i, fd = -ENODEV;
+
+          	if (copy_from_user(&d, argp, sizeof(d)))
+          		return -EFAULT;
+          	if (!d.len || !d.heap_id_mask)
+          		return -EINVAL;
+          	if (d.flags & (ION_FLAG_SECURE | ION_FLAGS_CP_MASK)) {
+          		pr_warn_ratelimited("ion_shim: secure alloc refused, mask %#x flags %#x\n",
+          				    d.heap_id_mask, d.flags);
+          		return -EOPNOTSUPP;
+          	}
+
+          	for (i = 0; i < ARRAY_SIZE(ion_map); i++) {
+          		const struct ion_map *m = &ion_map[i];
+          		const char *name = m->heap;
+          		struct dma_heap *heap;
+
+          		if (!(d.heap_id_mask & (1U << m->bit)))
+          			continue;
+          		if (!(d.flags & ION_FLAG_CACHED) && m->uncached)
+          			name = m->uncached;
+          		heap = dma_heap_find(name);
+          		if (!heap)
+          			continue;
+          		fd = dma_heap_bufferfd_alloc(heap, d.len, O_RDWR | O_CLOEXEC, 0);
+          		dma_heap_put(heap);
+          		if (fd >= 0)
+          			break;
+          	}
+          	if (fd < 0) {
+          		pr_warn_ratelimited("ion_shim: alloc failed %d, mask %#x len %llu\n",
+          				    fd, d.heap_id_mask, d.len);
+          		return fd;
+          	}
+
+          	d.fd = fd;
+          	d.unused = 0;
+          	/* the fd is already installed; userspace owns it even if this fails */
+          	if (copy_to_user(argp, &d, sizeof(d)))
+          		return -EFAULT;
+          	return 0;
+          }
+
+          static long ion_shim_query(void __user *argp)
+          {
+          	struct ion_heap_query q;
+          	struct ion_heap_data __user *out;
+          	u32 i, n = 0;
+
+          	if (copy_from_user(&q, argp, sizeof(q)))
+          		return -EFAULT;
+          	out = u64_to_user_ptr(q.heaps);
+
+          	for (i = 0; i < ARRAY_SIZE(ion_map); i++) {
+          		struct dma_heap *heap = dma_heap_find(ion_map[i].heap);
+          		struct ion_heap_data h = {};
+
+          		if (!heap)
+          			continue;
+          		dma_heap_put(heap);
+          		if (out) {
+          			if (n >= q.cnt)
+          				break;
+          			strscpy(h.name, ion_map[i].ion_name, sizeof(h.name));
+          			h.type = ion_map[i].type;
+          			h.heap_id = ion_map[i].bit;
+          			if (copy_to_user(&out[n], &h, sizeof(h)))
+          				return -EFAULT;
+          		}
+          		n++;
+          	}
+          	q.cnt = n;
+          	return copy_to_user(argp, &q, sizeof(q)) ? -EFAULT : 0;
+          }
+
+          static long ion_shim_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
+          {
+          	void __user *argp = (void __user *)arg;
+
+          	switch (cmd) {
+          	case ION_IOC_ALLOC:
+          		return ion_shim_alloc(argp);
+          	case ION_IOC_HEAP_QUERY:
+          		return ion_shim_query(argp);
+          	case ION_IOC_ABI_VERSION:
+          		return put_user(2U, (__u32 __user *)argp);
+          	default:
+          		/* -ENOTTY also tells libion this is not the legacy handle ABI */
+          		return -ENOTTY;
+          	}
+          }
+
+          static const struct file_operations ion_shim_fops = {
+          	.owner		= THIS_MODULE,
+          	.unlocked_ioctl	= ion_shim_ioctl,
+          	.compat_ioctl	= compat_ptr_ioctl,
+          };
+
+          static struct miscdevice ion_shim_dev = {
+          	.minor	= MISC_DYNAMIC_MINOR,
+          	.name	= "ion",
+          	.fops	= &ion_shim_fops,
+          	.mode	= 0664,
+          };
+
+          static int __init ion_shim_init(void)
+          {
+          	return misc_register(&ion_shim_dev);
+          }
+          device_initcall(ion_shim_init);
+          EOF
+          echo 'obj-y += ion_shim.o' >> kernel/drivers/dma-buf/Makefile
+
+      - name: Compile Image
+        working-directory: kernel
+        run: |
+          set -o pipefail
+          make O=../out ARCH=arm64 LLVM=1 -j$(nproc) Image 2>&1 | tee ../kernel.log
+
+      - name: Simpan hasil
+        uses: actions/upload-artifact@v4
+        with:
+          name: hasil-v16
+          path: out/arch/arm64/boot/Image
